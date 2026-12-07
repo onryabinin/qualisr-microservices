@@ -69,6 +69,15 @@ def check_rejections(client, ui):
     ):
         expect(client.post("/experiments", json={"dataset_id": BUILTIN, **patch}), 422)
 
+    for groups in (["vgg", "vgg_pca5"], ["resnet_pca50", "resnet"]):
+        for endpoint in (client, ui):
+            response = expect(endpoint.post("/experiments", json={"dataset_id": BUILTIN, "features": groups}), 422)
+            assert response.json()["detail"] == f"Select only one feature group from {', '.join(groups)}"
+    mixed = expect(client.post("/experiments", json={
+        "dataset_id": BUILTIN, "features": ["vgg_pca5", "resnet"],
+    }), 201).json()
+    expect(client.delete(f"/experiments/{mixed['id']}"), 204)
+
     for endpoint in (client, ui):
         response = expect(endpoint.post(
             "/experiments",
@@ -169,6 +178,43 @@ def check_concurrent_runs(client, dataset_id):
     return ids
 
 
+def check_cancellation(client, ui):
+    running_id = enqueue(client, dataset_id=BUILTIN, mode="cv", n_splits=4)
+    running_path = f"/experiments/{running_id}"
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        run = expect(client.get(running_path), 200).json()
+        assert run["status"] in {"queued", "running"}, run
+        if run["status"] == "running" and client.get(running_path + "/log").status_code == 200:
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError(f"Experiment {running_id} did not start")
+
+    queued_id = enqueue(client, dataset_id=BUILTIN)
+    next_id = enqueue(client, dataset_id=BUILTIN)
+    queued_path = f"/experiments/{queued_id}"
+    queued = expect(ui.post(queued_path + "/cancel"), 202).json()
+    assert queued["status"] == "cancelled" and queued["started_at"] is None and queued["finished_at"]
+    assert expect(client.get(queued_path + "/artifacts"), 200).json() == []
+    assert expect(client.post(queued_path + "/cancel"), 202).json() == queued
+    expect(client.post(queued_path + "/run"), 409)
+
+    assert expect(client.post(running_path + "/cancel"), 202).json()["status"] == "cancelling"
+    following = wait_for_run(client, next_id)
+    cancelled = expect(client.get(running_path), 200).json()
+    assert cancelled["status"] == "cancelled" and cancelled["finished_at"] <= following["started_at"]
+    assert cancelled["exit_code"] < 0 and cancelled["results"] is None and cancelled["error"] is None
+    assert expect(ui.post(running_path + "/cancel"), 202).json() == cancelled
+    expect(client.get(running_path + "/results"), 409)
+    expect(client.post(f"/experiments/{next_id}/cancel"), 409)
+    artifacts = expect(client.get(running_path + "/artifacts"), 200).json()
+    assert {item["path"] for item in artifacts} == {"config.json", "runner.log"}
+    assert "Experiment cancelled by user" in expect(ui.get(running_path + "/log"), 200).text
+    print("Queued and running experiments cancelled, log preserved, and next run completed", flush=True)
+    return [queued_id, running_id]
+
+
 def snapshot(client, ui, dataset_id, import_id, run_ids):
     dataset = expect(client.get(f"/datasets/{dataset_id}"), 200).json()
     batch = expect(client.get(f"/datasets/{dataset_id}/batches?feature=nr&limit=500"), 200).json()
@@ -189,11 +235,14 @@ def snapshot(client, ui, dataset_id, import_id, run_ids):
             payload = expect(ui.get(f"/artifacts/{item['id']}"), 200).content
             assert len(payload) == item["size"]
             assert hashlib.sha256(payload).hexdigest() == item["sha256"], item["path"]
-        config = expect(ui.get(f"/artifacts/{by_path['config.json']['id']}"), 200).json()
-        assert config["experiment_name"] == run_id and config["seed"] == run["seed"]
-        assert config["paths"]["plots_root"].endswith(f"/{run_id}/outputs")
-        log = expect(ui.get(f"/experiments/{run_id}/log"), 200).content
-        assert hashlib.sha256(log).hexdigest() == by_path["runner.log"]["sha256"]
+        if run["started_at"] is None:
+            assert run["status"] == "cancelled" and not files
+        else:
+            config = expect(ui.get(f"/artifacts/{by_path['config.json']['id']}"), 200).json()
+            assert config["experiment_name"] == run_id and config["seed"] == run["seed"]
+            assert config["paths"]["plots_root"].endswith(f"/{run_id}/outputs")
+            log = expect(ui.get(f"/experiments/{run_id}/log"), 200).content
+            assert hashlib.sha256(log).hexdigest() == by_path["runner.log"]["sha256"]
         if run["status"] == "succeeded":
             path = f"{run['output_path']}/predictions/predictions_randomforest.csv"
             prediction_hashes.add(by_path[path]["sha256"])
@@ -217,17 +266,18 @@ def main():
             before = json.loads(args.snapshot.read_text(encoding="utf-8"))
             after = snapshot(client, ui, before["dataset"]["id"], before["import"]["id"], before["runs"])
             assert before == after, "Dataset, import, history or artifact metadata changed after recreation"
-            print("Dataset, import, four runs and all artifact bytes persisted after recreation")
+            print(f"Dataset, import, {len(after['runs'])} runs and all artifact bytes persisted after recreation")
             return
 
         if args.snapshot.exists():
             parser.error("Snapshot already exists. Choose a new path.")
         check_rejections(client, ui)
+        cancelled = check_cancellation(client, ui)
         failed = check_cli_failures(client)
         entry = upload(client)
         dataset_id = entry["dataset"]["id"]
         successful = check_concurrent_runs(client, dataset_id)
-        saved = snapshot(client, ui, dataset_id, entry["import_id"], successful + failed)
+        saved = snapshot(client, ui, dataset_id, entry["import_id"], successful + failed + cancelled)
         with args.snapshot.open("x", encoding="utf-8") as stream:
             json.dump(saved, stream, indent=2, ensure_ascii=False)
         print(f"Separate configs, logs and outputs verified. Snapshot: {args.snapshot}")

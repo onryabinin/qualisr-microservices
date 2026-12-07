@@ -7,6 +7,7 @@ h3 { margin-top: 1.5rem; }
 section { background: white; padding: 1.3rem; margin: 1rem 0; border: 1px solid #d8e0ea; border-radius: 0.6rem; }
 fieldset { border: 1px solid #ccd6e2; border-radius: 0.4rem; margin: 0.8rem 0; padding: 0.8rem; }
 .fields, .choices, .actions { display: flex; gap: 0.7rem 1rem; flex-wrap: wrap; align-items: start; }
+#features label:has(input:disabled), #references label:has(input:disabled) { color: #64748b; cursor: not-allowed; }
 .fields > label, .model { display: grid; gap: 0.35rem; }
 .model { min-width: 13rem; }
 input, select, textarea, button { font: inherit; }

@@ -1,7 +1,10 @@
 import json
 import logging
+import os
+import re
+import signal
 import subprocess
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from importlib.metadata import version
 from pathlib import Path
 from platform import python_version
@@ -20,6 +23,7 @@ LOGGER = logging.getLogger("uvicorn.error")
 SETTINGS = CONFIG["ml"]
 RUNS = WORKSPACE / "runs"
 TEMPLATE = Path(SETTINGS["template"])
+RETRYABLE_STORAGE_ERRORS = {500, 502, 503, 504}
 
 
 def run_settings(experiment, dataset):
@@ -213,7 +217,30 @@ def parse_results(output, config, dataset):
     }
 
 
-def invoke_cli(config_path, log, stop):
+def terminate_cli(process):
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGTERM)
+    with suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=3)
+    # The CLI can exit before the subprocesses it started.
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+    return process.wait()
+
+
+def cancellation_requested(run_id):
+    try:
+        return get_run(run_id)["status"] == "cancelling"
+    except HTTPException as exc:
+        if exc.status_code not in RETRYABLE_STORAGE_ERRORS:
+            raise
+        LOGGER.warning("Could not check cancellation of %s: %s", run_id, exc.detail)
+        return False
+
+
+def invoke_cli(run_id, config_path, log, stop):
+    if cancellation_requested(run_id):
+        return None, True
     with subprocess.Popen(
         ["qualisr-run-regressors", "--config", str(config_path)],
         cwd=config_path.parent,
@@ -221,15 +248,16 @@ def invoke_cli(config_path, log, stop):
         stderr=subprocess.STDOUT,
         start_new_session=True,
     ) as process:
-        while process.poll() is None:
-            if stop.wait(SETTINGS["poll_seconds"]):
-                process.terminate()
-                try:
-                    return process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    return process.wait()
-        return process.returncode
+        try:
+            while process.poll() is None:
+                if stop.wait(SETTINGS["poll_seconds"]):
+                    return terminate_cli(process), False
+                if cancellation_requested(run_id):
+                    return terminate_cli(process), True
+            return process.returncode, False
+        finally:
+            if process.poll() is None:
+                terminate_cli(process)
 
 
 def artifact_paths(directory):
@@ -246,16 +274,51 @@ def save_run_status(run_id, update, stop):
             api("storage", "PATCH", path, json=update)
             return
         except HTTPException as exc:
-            if exc.status_code not in {500, 502, 503, 504} or stop.is_set():
+            if exc.status_code not in RETRYABLE_STORAGE_ERRORS or stop.is_set():
                 raise
             LOGGER.warning("Could not save status %s of %s: %s", update["status"], run_id, exc.detail)
             retrying = True
             stop.wait(SETTINGS["poll_seconds"])
 
 
+def finish_cancelled(run_id, exit_code, stop):
+    directory = RUNS / run_id
+    log_path = directory / "runner.log"
+    if log_path.is_file():
+        with log_path.open("a", encoding="utf-8") as log:
+            log.write("\nExperiment cancelled by user.\n")
+    paths = [name for name in ("config.json", "runner.log") if (directory / name).is_file()]
+    save_run_status(run_id, {
+        "status": "cancelled", "exit_code": exit_code, "artifact_paths": paths,
+        "config_path": "config.json" if "config.json" in paths else None,
+        "log_path": "runner.log" if "runner.log" in paths else None,
+    }, stop)
+
+
+def finish_run(run_id, update, stop):
+    if update["status"] != "cancelled":
+        update["artifact_paths"] = artifact_paths(RUNS / run_id)
+        if "runner.log" in update["artifact_paths"]:
+            update["log_path"] = "runner.log"
+        try:
+            save_run_status(run_id, update, stop)
+            return
+        except HTTPException as exc:
+            if exc.status_code != 409 or get_run(run_id)["status"] != "cancelling":
+                raise
+    finish_cancelled(run_id, update.get("exit_code"), stop)
+
+
 def execute(run, stop):
     run_id = run["id"]
-    save_run_status(run_id, {"status": "running"}, stop)
+    try:
+        save_run_status(run_id, {"status": "running"}, stop)
+    except HTTPException as exc:
+        if exc.status_code not in {404, 409}:
+            raise
+        if exc.status_code == 409 and get_run(run_id)["status"] == "cancelling":
+            finish_cancelled(run_id, None, stop)
+        return
     directory = RUNS / run_id
     update = {"exit_code": None}
     try:
@@ -267,25 +330,23 @@ def execute(run, stop):
                 with config_path.open("x", encoding="utf-8") as stream:
                     json.dump(config, stream, indent=2)
                 update["config_path"] = "config.json"
-                exit_code = invoke_cli(config_path, log, stop)
+                exit_code, cancelled = invoke_cli(run_id, config_path, log, stop)
                 update["exit_code"] = exit_code
-                if exit_code != 0:
-                    raise RuntimeError(f"QualiSR-Lab exited with code {exit_code}. See runner.log")
-                output = directory / "outputs" / f"{run_id}@pca{config['features']['pca_n']}"
-                update["results"] = parse_results(output, config, dataset)
-                update["output_path"] = output.relative_to(directory).as_posix()
+                if not cancelled:
+                    if exit_code != 0:
+                        raise RuntimeError(f"QualiSR-Lab exited with code {exit_code}. See runner.log")
+                    output = directory / "outputs" / f"{run_id}@pca{config['features']['pca_n']}"
+                    update["results"] = parse_results(output, config, dataset)
+                    update["output_path"] = output.relative_to(directory).as_posix()
             except (ValueError, OSError, KeyError, TypeError, RuntimeError, HTTPException) as exc:
                 log.write(f"ML service error: {exc}\n")
                 raise
-        update["status"] = "succeeded"
+        update["status"] = "cancelled" if cancelled else "succeeded"
     except (ValueError, OSError, KeyError, TypeError, RuntimeError, HTTPException) as exc:
         LOGGER.error("Run %s failed: %s", run_id, exc)
         update.update(status="failed", error=str(exc))
 
-    update["artifact_paths"] = artifact_paths(directory)
-    if "runner.log" in update["artifact_paths"]:
-        update["log_path"] = "runner.log"
-    save_run_status(run_id, update, stop)
+    finish_run(run_id, update, stop)
 
 
 def worker(stop):
@@ -303,18 +364,15 @@ def worker(stop):
 @asynccontextmanager
 async def lifespan(_app):
     RUNS.mkdir(parents=True, exist_ok=True)
-    for run in api("storage", "GET", "/runs", params={"status": "running"}):
-        paths = artifact_paths(RUNS / run["id"])
-        api(
-            "storage", "PATCH", f"/runs/{run['id']}",
-            json={
-                "status": "failed", "error": "ML service restarted during execution",
-                "artifact_paths": paths,
-                "config_path": "config.json" if "config.json" in paths else None,
-                "log_path": "runner.log" if "runner.log" in paths else None,
-            },
-        )
     stop = Event()
+    for run in api("storage", "GET", "/runs", params={"status": "running"}):
+        config_path = RUNS / run["id"] / "config.json"
+        finish_run(run["id"], {
+            "status": "failed", "error": "ML service restarted during execution",
+            "config_path": "config.json" if config_path.is_file() else None,
+        }, stop)
+    for run in api("storage", "GET", "/runs", params={"status": "cancelling"}):
+        finish_cancelled(run["id"], run["exit_code"], stop)
     thread = Thread(target=worker, args=(stop,), name="qualisr-worker")
     thread.start()
     try:
@@ -331,6 +389,10 @@ app = service_app("ml", lifespan=lifespan)
 def create_run(experiment: Experiment):
     dataset = api("storage", "GET", f"/datasets/{experiment.dataset_id}")
     _, selected = run_settings(experiment, dataset)
+    for pattern in CONFIG["exclusive_feature_group_patterns"]:
+        variants = [group for group in selected if re.fullmatch(pattern, group)]
+        if len(variants) > 1:
+            raise HTTPException(422, f"Select only one feature group from {', '.join(variants)}")
     body = experiment.model_copy(update={"features": selected})
     return api("storage", "POST", "/runs", json=body.model_dump())
 

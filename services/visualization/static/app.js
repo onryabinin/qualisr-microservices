@@ -1,14 +1,16 @@
 const $ = id => document.getElementById(id);
 const statusLabels = {
   created: 'Создан', queued: 'В очереди', running: 'Выполняется',
+  cancelling: 'Прерывается', cancelled: 'Прерван',
   succeeded: 'Завершён', failed: 'Ошибка',
 };
 const modelLabels = {randomforest: 'Random Forest', xgb: 'XGBoost', catboost: 'CatBoost'};
 const modeLabels = {split: 'Групповой split', cv: 'Групповая CV'};
-const active = new Set(['queued', 'running']);
+const active = new Set(['queued', 'running', 'cancelling']);
 const datasets = new Map();
 const history = new Map();
 const selectedRuns = new Set();
+let featureSettings;
 let shown;
 let comparisonRequest = 0;
 
@@ -51,10 +53,60 @@ function checked(id) {
   return [...$(id).querySelectorAll('input:checked:not(:disabled)')].map(input => input.value);
 }
 
-function syncReferences() {
-  const fr = checked('features').includes('fr');
-  $('references').hidden = !fr;
-  $('references').disabled = !fr;
+function conflictsWith(columns, selectedGroups) {
+  const conflicts = [];
+  for (const [group, selectedColumns] of selectedGroups) {
+    const column = columns.find(name => selectedColumns.has(name));
+    if (column !== undefined) conflicts.push(`${group} (${column})`);
+  }
+  return conflicts.length ? `Совпадение с ${conflicts.join(', ')}` : '';
+}
+
+function exclusiveGroupConflict(group, selectedGroups) {
+  const family = featureSettings.exclusive_group_patterns.find(pattern => pattern.test(group));
+  const other = family && [...selectedGroups.keys()].find(name => family.test(name));
+  return other ? `Несовместимо с ${other}` : '';
+}
+
+function showChoiceConflict(input, conflict, unavailable = false) {
+  input.disabled = unavailable || Boolean(conflict);
+  input.parentElement.title = conflict;
+  input.setAttribute('aria-description', conflict);
+}
+
+function syncFeatureChoices() {
+  const inputs = [...$('features').querySelectorAll('input')];
+  const refs = [...$('references').querySelectorAll('input')];
+  const features = datasets.get($('dataset').value)?.features ?? {};
+  const frColumns = new Map(refs.map(input => [
+    input.value, (features.fr ?? []).filter(column => column.toLowerCase().endsWith('_' + input.value)),
+  ]));
+  const selectedRefs = refs.filter(input => input.checked).map(input => input.value);
+  const columns = new Map(Object.entries(features));
+  columns.set('fr', selectedRefs.flatMap(ref => frColumns.get(ref)));
+  if (features.stats) {
+    // The CLI excludes these columns from stats before merging the feature tables.
+    columns.set('stats', features.stats.filter(column => !featureSettings.exclude_columns.includes(column)));
+  }
+
+  const selected = new Map(inputs.filter(input => input.checked).map(input => [
+    input.value, new Set(columns.get(input.value)),
+  ]));
+  for (const input of inputs) {
+    const conflict = input.checked ? '' : exclusiveGroupConflict(input.value, selected)
+      || conflictsWith(columns.get(input.value), selected);
+    showChoiceConflict(input, conflict);
+  }
+
+  const fr = inputs.find(input => input.value === 'fr');
+  $('references').hidden = !(fr?.checked || fr?.disabled);
+  $('references').disabled = $('references').hidden;
+  selected.delete('fr');
+  for (const input of refs) {
+    const columns = frColumns.get(input.value);
+    const conflict = input.checked ? '' : conflictsWith(columns, selected);
+    showChoiceConflict(input, conflict, !columns.length);
+  }
 }
 
 function renderDataset() {
@@ -68,19 +120,22 @@ function renderDataset() {
     $('n-splits').max = n_groups;
     $('n-splits').value = Math.max(2, Math.min(n_groups, Number($('n-splits').value)));
     for (const [group, columns] of Object.entries(features)) {
-      $('features').append(choice(group, group, ['nr', 'fr'].includes(group)));
+      $('features').append(choice(group, group));
       $('feature-columns').append(node('dt', group), node('dd', columns.join(', ')));
     }
     $('feature-columns').append(node('dt', 'Файлы'), node('dd', Object.keys(files).join(', ')));
     const refs = [...$('references').querySelectorAll('input')];
-    for (const input of refs) {
-      input.disabled = !(features.fr || []).some(column => column.toLowerCase().endsWith('_' + input.value));
-      input.checked = false;
-    }
-    const preferred = refs.find(input => !input.disabled);
-    if (preferred) preferred.checked = true;
+    const preferred = refs.find(input =>
+      (features.fr ?? []).some(column => column.toLowerCase().endsWith('_' + input.value)));
+    for (const input of refs) input.checked = input === preferred;
   }
-  syncReferences();
+  syncFeatureChoices();
+  for (const input of $('features').querySelectorAll('input')) {
+    if (featureSettings.default_groups.includes(input.value) && !input.disabled) {
+      input.checked = true;
+      syncFeatureChoices();
+    }
+  }
 }
 
 async function loadDatasets(selected) {
@@ -340,6 +395,7 @@ async function pollRun(view, run) {
       $('run-meta').textContent = parts.join(' · ');
       message('run-status', [statusLabels[run.status], run.error].filter(Boolean).join(' · '), Boolean(run.error));
       $('start-created').hidden = run.status !== 'created';
+      $('cancel-run').hidden = run.status !== 'queued' && run.status !== 'running';
       $('log-panel').hidden = run.status === 'created';
       if (run.status === 'created') return;
       if ($('log-panel').open) void loadLog(view);
@@ -371,6 +427,8 @@ function openRun(id, run) {
   $('results').hidden = true;
   $('downloads').hidden = true;
   $('start-created').hidden = true;
+  $('cancel-run').hidden = true;
+  $('cancel-run').disabled = false;
   $('log-panel').hidden = true;
   $('fold-panel').open = false;
   $('log-panel').open = false;
@@ -419,7 +477,8 @@ async function compare() {
 }
 
 $('dataset').onchange = renderDataset;
-$('features').onchange = syncReferences;
+$('features').onchange = syncFeatureChoices;
+$('references').onchange = syncFeatureChoices;
 $('mode').onchange = () => {
   const cv = $('mode').value === 'cv';
   $('split-setting').hidden = $('split-note').hidden = cv;
@@ -475,13 +534,31 @@ $('start-created').onclick = async () => {
     button.disabled = false;
   }
 };
+$('cancel-run').onclick = async () => {
+  const view = shown;
+  const button = $('cancel-run');
+  button.disabled = true;
+  try {
+    await api(`/experiments/${view.id}/cancel`, {method: 'POST'});
+  } catch (error) {
+    if (shown === view) {
+      message('run-status', error.message, true);
+      button.disabled = false;
+    }
+  }
+};
 $('refresh-log').onclick = () => loadLog(shown);
 $('prediction-model').onchange = () => renderScatter(shown);
 $('refresh-history').onclick = loadHistory;
 $('compare').onclick = compare;
 
 try {
-  const [, defaults] = await Promise.all([loadDatasets(), api('/model-defaults')]);
+  const [features, defaults] = await Promise.all([api('/feature-settings'), api('/model-defaults')]);
+  featureSettings = {
+    ...features,
+    exclusive_group_patterns: features.exclusive_group_patterns.map(pattern => new RegExp(pattern)),
+  };
+  await loadDatasets();
   renderModels(defaults);
   $('run-button').disabled = !datasets.size;
 } catch (error) {

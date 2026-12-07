@@ -22,15 +22,17 @@ def run_demo(client, dataset_id, mode):
 
     status = "queued"
     deadline = time.monotonic() + 120
-    while status not in {"succeeded", "failed"}:
+    while status not in {"succeeded", "failed", "cancelled"}:
         if time.monotonic() >= deadline:
             raise SystemExit(f"Истекло время ожидания. Проверьте {client.base_url.join(path.lstrip('/'))}")
         run = client.get(path).raise_for_status().json()
         if run["status"] != status:
             status = run["status"]
             print(f"  {status}", flush=True)
-        if status in {"queued", "running"}:
+        if status in {"queued", "running", "cancelling"}:
             time.sleep(0.75)
+    if status == "cancelled":
+        raise SystemExit("Эксперимент прерван.")
     if status == "failed":
         raise SystemExit(f"{run['error']} · {client.base_url.join(path.lstrip('/') + '/log')}")
 

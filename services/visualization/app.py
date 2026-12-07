@@ -1,25 +1,34 @@
 import csv
+import hashlib
 import io
+import json
 import math
 from pathlib import Path
 
 from fastapi import File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
-from shared.common import api, download, request, service_app, upload_parts
+from shared.common import CONFIG, api, download, request, service_app, upload_parts
 from shared.contracts import (
     CatBoostParams, Experiment, ExperimentModels, Name, RandomForestParams, ResourceId, XGBParams,
 )
 
 
+STATIC = Path(__file__).with_name("static")
+
 app = service_app("visualization")
-app.mount("/static", StaticFiles(directory=Path(__file__).with_name("static")), name="static")
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 
 @app.get("/", include_in_schema=False)
 def index():
-    return FileResponse(Path(__file__).with_name("index.html"), media_type="text/html")
+    html = Path(__file__).with_name("index.html").read_text(encoding="utf-8")
+    for filename in ("app.js", "style.css"):
+        version = hashlib.sha256((STATIC / filename).read_bytes()).hexdigest()[:12]
+        url = f"/static/{filename}"
+        html = html.replace(f'"{url}"', f'"{url}?v={version}"')
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/datasets")
@@ -40,6 +49,15 @@ def model_defaults():
     return ExperimentModels(randomforest=RandomForestParams(), xgb=XGBParams(), catboost=CatBoostParams())
 
 
+@app.get("/api/feature-settings")
+def feature_settings():
+    features = json.loads(Path(CONFIG["ml"]["template"]).read_text(encoding="utf-8"))["features"]
+    return {
+        "default_groups": features["include"], "exclude_columns": features["exclude_columns"],
+        "exclusive_group_patterns": CONFIG["exclusive_feature_group_patterns"],
+    }
+
+
 @app.get("/api/experiments")
 def list_experiments():
     return api("master", "GET", "/experiments")
@@ -54,6 +72,11 @@ def run_experiment(experiment: Experiment):
 @app.post("/api/experiments/{run_id}/run", status_code=202)
 def start_experiment(run_id: ResourceId):
     return api("master", "POST", f"/experiments/{run_id}/run")
+
+
+@app.post("/api/experiments/{run_id}/cancel", status_code=202)
+def cancel_experiment(run_id: ResourceId):
+    return api("master", "POST", f"/experiments/{run_id}/cancel")
 
 
 @app.get("/api/experiments/{run_id}")

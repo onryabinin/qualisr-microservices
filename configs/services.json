@@ -1,6 +1,7 @@
 {
   "workspace": "/workspace",
   "http_timeout": 30,
+  "exclusive_feature_group_patterns": ["^vgg(?:_pca[0-9]+)?$", "^resnet(?:_pca[0-9]+)?$"],
   "storage": {
     "url": "http://storage:8000"
   },

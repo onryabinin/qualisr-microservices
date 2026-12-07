@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 ResourceId = Annotated[str, Path(pattern=r"^(qualisr-set120|[0-9a-f]{32})$")]
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 Group = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
-RunStatus = Literal["created", "queued", "running", "succeeded", "failed"]
+RunStatus = Literal["created", "queued", "running", "cancelling", "cancelled", "succeeded", "failed"]
 Seed = Annotated[int, Field(strict=True, ge=0, le=2**32 - 1)]
 
 

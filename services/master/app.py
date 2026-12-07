@@ -69,6 +69,11 @@ def start_experiment(run_id: ResourceId):
     return api("ml", "POST", f"/runs/{run_id}/execute")
 
 
+@app.post("/experiments/{run_id}/cancel", status_code=202)
+def cancel_experiment(run_id: ResourceId):
+    return api("storage", "POST", f"/runs/{run_id}/cancel")
+
+
 @app.get("/experiments")
 def list_experiments():
     return api("storage", "GET", "/runs")

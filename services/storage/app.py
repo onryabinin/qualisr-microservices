@@ -23,8 +23,10 @@ RUNS = WORKSPACE / "runs"
 DATABASE = WORKSPACE / "metadata" / "storage.sqlite3"
 TRANSITIONS = {
     "created": {"queued"},
-    "queued": {"running"},
-    "running": {"succeeded", "failed"},
+    "queued": {"running", "cancelled"},
+    "running": {"succeeded", "failed", "cancelling"},
+    "cancelling": {"cancelled"},
+    "cancelled": set(),
     "succeeded": set(),
     "failed": set(),
 }
@@ -275,27 +277,44 @@ def register_artifacts(db, run_id, paths):
         ))
 
 
+def transition_run(db, run, update):
+    if update.status not in TRANSITIONS[run["status"]]:
+        raise HTTPException(409, f"Cannot change run from {run['status']} to {update.status}")
+    fields = update.model_dump(exclude_unset=True, exclude={"artifact_paths"})
+    if update.status == "queued":
+        run["queued_at"] = now()
+    elif update.status == "running":
+        run["started_at"] = now()
+    elif update.status in {"succeeded", "failed", "cancelled"}:
+        run["finished_at"] = now()
+        register_artifacts(db, run["id"], update.artifact_paths)
+    run.update(fields)
+    db.execute(
+        "UPDATE runs SET status = ?, metadata = ? WHERE id = ?",
+        (update.status, json.dumps(run), run["id"]),
+    )
+    return run
+
+
 @app.patch("/runs/{run_id}")
 def update_run(run_id: ResourceId, update: RunUpdate):
     with connection() as db:
         db.execute("BEGIN IMMEDIATE")
+        return transition_run(db, record(db, "runs", run_id), update)
+
+
+@app.post("/runs/{run_id}/cancel", status_code=202)
+def cancel_run(run_id: ResourceId):
+    with connection() as db:
+        db.execute("BEGIN IMMEDIATE")
         run = record(db, "runs", run_id)
-        if update.status not in TRANSITIONS[run["status"]]:
-            raise HTTPException(409, f"Cannot change run from {run['status']} to {update.status}")
-        fields = update.model_dump(exclude_unset=True, exclude={"artifact_paths"})
-        if update.status == "queued":
-            run["queued_at"] = now()
-        elif update.status == "running":
-            run["started_at"] = now()
-        else:
-            run["finished_at"] = now()
-            register_artifacts(db, run_id, update.artifact_paths)
-        run.update(fields)
-        db.execute(
-            "UPDATE runs SET status = ?, metadata = ? WHERE id = ?",
-            (update.status, json.dumps(run), run_id),
-        )
-    return run
+        if run["status"] in {"cancelling", "cancelled"}:
+            return run
+        if run["status"] == "queued":
+            return transition_run(db, run, RunUpdate(status="cancelled"))
+        if run["status"] == "running":
+            return transition_run(db, run, RunUpdate(status="cancelling"))
+        raise HTTPException(409, f"Cannot cancel a {run['status']} experiment")
 
 
 @app.delete("/runs/{run_id}", status_code=204)
@@ -303,7 +322,7 @@ def delete_run(run_id: ResourceId):
     with connection() as db:
         db.execute("BEGIN IMMEDIATE")
         run = record(db, "runs", run_id)
-        if run["status"] in {"queued", "running"}:
+        if run["status"] in {"queued", "running", "cancelling"}:
             raise HTTPException(409, "Experiment is active")
         delete_files_and_record(db, "runs", run_id, RUNS / run_id)
 
