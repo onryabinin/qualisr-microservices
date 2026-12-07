@@ -57,14 +57,16 @@ def run_cli(workdir, fixture, mode):
     log_path = run_dir / "runner.log"
     cli = Path(sys.executable).with_name("qualisr-run-regressors")
     with log_path.open("w", encoding="utf-8") as log:
-        subprocess.run(
+        result = subprocess.run(
             [str(cli), "--config", str(config_path)],
             cwd=run_dir,
             env={**os.environ, "MPLBACKEND": "Agg", "MPLCONFIGDIR": str(workdir / "matplotlib")},
             stdout=log,
             stderr=subprocess.STDOUT,
-            check=True,
         )
+    if result.returncode:
+        sys.stderr.write(log_path.read_text(encoding="utf-8"))
+        result.check_returncode()
     assert config_path.read_text(encoding="utf-8") == config_text
     return run_dir / "outputs" / f"{mode}@pca{config['features']['pca_n']}", config
 
